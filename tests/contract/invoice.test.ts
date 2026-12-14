@@ -12,47 +12,17 @@
  */
 import { FrihetApi } from '../../credentials/FrihetApi.credentials';
 import { Frihet } from '../../nodes/Frihet/Frihet.node';
+import { frihetApiRequest } from '../../nodes/Frihet/GenericFunctions';
 import { buildMockContext, lastRequest } from '../_helpers/n8n-mock';
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 describe('Frihet node — contract vs Frihet ERP publicApi d5f3f3cd', () => {
 	describe('invoice.markPaid', () => {
-		it('pre-fetches the invoice and POSTs /paid only when paymentAuthorityVersion !== 1', async () => {
-			// ERP contract: legacy /paid does NOT check paymentAuthorityVersion
-			// (publicApi.ts:5827-5859). V1 invoices diverge silently. The
-			// node pre-fetches and fails closed on V1.
-			const { ctx, captured } = buildMockContext({
-				params: {
-					resource: 'invoice',
-					operation: 'markPaid',
-					invoiceId: 'inv_legacy',
-					markPaidAdditional: { paidDate: '2026-08-15' },
-				},
-				responseFor: (req) => {
-					// First call: GET invoice (pre-fetch)
-					if (req.method === 'GET' && req.uri.endsWith('/v1/invoices/inv_legacy')) {
-						return { data: { id: 'inv_legacy', status: 'sent', paymentAuthorityVersion: undefined } };
-					}
-					// Second call: POST /paid
-					if (req.method === 'POST' && req.uri.endsWith('/v1/invoices/inv_legacy/paid')) {
-						return { data: { success: true, status: 'paid', paidAt: '2026-08-15' } };
-					}
-					throw new Error(`Unexpected request: ${req.method} ${req.uri}`);
-				},
-			});
-
-			await new Frihet().execute.call(ctx);
-
-			// Two requests: GET invoice, POST /paid
-			expect(captured.length).toBe(2);
-			expect(captured[0].method).toBe('GET');
-			expect(captured[0].uri).toBe('https://api.frihet.io/v1/invoices/inv_legacy');
-			expect(captured[1].method).toBe('POST');
-			expect(captured[1].uri).toBe('https://api.frihet.io/v1/invoices/inv_legacy/paid');
-			expect(captured[1].body).toEqual({ paidDate: '2026-08-15' });
-		});
-
-		it('FAILS CLOSED when invoice has paymentAuthorityVersion=1', async () => {
-			// V1 invoices must NOT be touched by the legacy endpoint.
+		it('POSTs /v1/invoices/:id/paid directly with Idempotency-Key (supports legacy and Payment Authority V1)', async () => {
+			// ERP contract (publicApiInvoicePaid.ts): POST /v1/invoices/:id/paid
+			// natively settles both legacy and paymentAuthorityVersion=1 invoices
+			// when Idempotency-Key is present. No client-side GET pre-fetch needed.
 			const { ctx, captured } = buildMockContext({
 				params: {
 					resource: 'invoice',
@@ -61,18 +31,33 @@ describe('Frihet node — contract vs Frihet ERP publicApi d5f3f3cd', () => {
 					markPaidAdditional: { paidDate: '2026-08-15' },
 				},
 				responseFor: (req) => {
-					if (req.method === 'GET' && req.uri.endsWith('/v1/invoices/inv_v1')) {
-						return { data: { id: 'inv_v1', status: 'sent', paymentAuthorityVersion: 1 } };
+					if (req.method === 'POST' && req.uri.endsWith('/v1/invoices/inv_v1/paid')) {
+						return {
+							success: true,
+							status: 'paid',
+							paidAt: '2026-08-15',
+							paymentReceiptId: 'pay_v1_123',
+							accountingStatus: 'posted',
+						};
 					}
 					throw new Error(`Unexpected request: ${req.method} ${req.uri}`);
 				},
 			});
 
-			await expect(new Frihet().execute.call(ctx)).rejects.toThrow(/paymentAuthorityVersion=1/);
+			const result = await new Frihet().execute.call(ctx);
 
-			// Only the GET was issued. No POST /paid reached the wire.
 			expect(captured.length).toBe(1);
-			expect(captured[0].method).toBe('GET');
+			expect(captured[0].method).toBe('POST');
+			expect(captured[0].uri).toBe('https://api.frihet.io/v1/invoices/inv_v1/paid');
+			expect(captured[0].headers['Idempotency-Key']).toMatch(UUID_V4_RE);
+			expect(captured[0].body).toEqual({ paidDate: '2026-08-15' });
+			expect(result[0][0].json).toMatchObject({
+				success: true,
+				status: 'paid',
+				paidAt: '2026-08-15',
+				paymentReceiptId: 'pay_v1_123',
+				accountingStatus: 'posted',
+			});
 		});
 
 		it('POST /v1/invoices/:id/paid body contains only paidDate (no paymentMethod)', async () => {
@@ -88,19 +73,16 @@ describe('Frihet node — contract vs Frihet ERP publicApi d5f3f3cd', () => {
 						paymentMethod: 'bank_transfer', // <- phantom field on the legacy endpoint
 					},
 				},
-				responseFor: (req) => {
-					if (req.method === 'GET') {
-						return { data: { id: 'inv_pm', status: 'sent' } };
-					}
-					return { data: { success: true, status: 'paid', paidAt: '2026-08-15' } };
-				},
+				responseFor: () => ({ data: { success: true, status: 'paid', paidAt: '2026-08-15' } }),
 			});
 
 			await new Frihet().execute.call(ctx);
 
-			const post = captured.find((c) => c.method === 'POST');
-			expect(post).toBeDefined();
-			expect(post!.body).toEqual({ paidDate: '2026-08-15' });
+			expect(captured.length).toBe(1);
+			const post = captured[0];
+			expect(post.method).toBe('POST');
+			expect(post.headers['Idempotency-Key']).toMatch(UUID_V4_RE);
+			expect(post.body).toEqual({ paidDate: '2026-08-15' });
 		});
 
 		it('POST /v1/invoices/:id/paid omits body when no paidDate given', async () => {
@@ -111,19 +93,16 @@ describe('Frihet node — contract vs Frihet ERP publicApi d5f3f3cd', () => {
 					invoiceId: 'inv_no_date',
 					markPaidAdditional: {},
 				},
-				responseFor: (req) => {
-					if (req.method === 'GET') {
-						return { data: { id: 'inv_no_date', status: 'sent' } };
-					}
-					return { data: { success: true, status: 'paid', paidAt: '2026-08-20' } };
-				},
+				responseFor: () => ({ data: { success: true, status: 'paid', paidAt: '2026-08-20' } }),
 			});
 
 			await new Frihet().execute.call(ctx);
 
-			const post = captured.find((c) => c.method === 'POST');
-			expect(post).toBeDefined();
-			expect(post!.body).toBeUndefined();
+			expect(captured.length).toBe(1);
+			const post = captured[0];
+			expect(post.method).toBe('POST');
+			expect(post.headers['Idempotency-Key']).toMatch(UUID_V4_RE);
+			expect(post.body).toBeUndefined();
 		});
 	});
 
@@ -508,6 +487,151 @@ describe('Frihet node — contract vs Frihet ERP publicApi d5f3f3cd', () => {
 
 			await expect(new Frihet().execute.call(ctx)).rejects.toThrow(/Client not found/);
 			expect(captured.length).toBe(1);
+		});
+
+		it('unwraps { error, detail } on POST errors cleanly', async () => {
+			const { ctx, captured } = buildMockContext({
+				params: {
+					resource: 'invoice',
+					operation: 'markPaid',
+					invoiceId: 'inv_403',
+					markPaidAdditional: {},
+				},
+				responseFor: () => {
+					const err: any = new Error('Request failed');
+					err.statusCode = 403;
+					err.response = {
+						statusCode: 403,
+						body: {
+							error: 'FORBIDDEN',
+							detail: 'API key requires invoices:write scope',
+							meta: { requestId: 'req_403' },
+						},
+					};
+					throw err;
+				},
+			});
+
+			await expect(new Frihet().execute.call(ctx)).rejects.toThrow(
+				/403.*FORBIDDEN: API key requires invoices:write scope/,
+			);
+			expect(captured).toHaveLength(1);
+			expect(captured[0].headers['Idempotency-Key']).toMatch(UUID_V4_RE);
+		});
+
+		it('unwraps { error: string } on POST errors cleanly', async () => {
+			const { ctx, captured } = buildMockContext({
+				params: {
+					resource: 'invoice',
+					operation: 'create',
+					clientName: 'Acme SA',
+					items: { item: [{ description: 'Consulting', quantity: 1, unitPrice: 100 }] },
+				},
+				responseFor: () => {
+					const err: any = new Error('Request failed');
+					err.response = {
+						status: 400,
+						data: { error: 'clientName is required' },
+					};
+					throw err;
+				},
+			});
+
+			await expect(new Frihet().execute.call(ctx)).rejects.toThrow(/400.*clientName is required/);
+			expect(captured).toHaveLength(1);
+			expect(captured[0].headers['Idempotency-Key']).toMatch(UUID_V4_RE);
+		});
+
+		it('unwraps { error: { message } } on POST errors without [object Object]', async () => {
+			const { ctx, captured } = buildMockContext({
+				params: {
+					resource: 'invoice',
+					operation: 'send',
+					invoiceId: 'inv_nested',
+					sendEmail: '[email protected]',
+				},
+				responseFor: () => {
+					const err: any = new Error('Request failed');
+					err.statusCode = 422;
+					err.response = {
+						statusCode: 422,
+						body: { error: { message: 'Recipient email domain rejected', code: 'INVALID_EMAIL' } },
+					};
+					throw err;
+				},
+			});
+
+			const promise = new Frihet().execute.call(ctx);
+			await expect(promise).rejects.toThrow(/422.*Recipient email domain rejected/);
+			await expect(promise).rejects.not.toThrow(/\[object Object\]/);
+			expect(captured).toHaveLength(1);
+			expect(captured[0].headers['Idempotency-Key']).toMatch(UUID_V4_RE);
+		});
+	});
+
+	describe('Idempotency-Key injection', () => {
+		it('auto-injects distinct UUID v4 Idempotency-Key headers on POST operations and omits on GET/PATCH/DELETE', async () => {
+			const { ctx: createCtx, captured: createCaptured } = buildMockContext({
+				params: {
+					resource: 'invoice',
+					operation: 'create',
+					clientName: 'Acme SA',
+					items: { item: [{ description: 'Item', quantity: 1, unitPrice: 50 }] },
+				},
+				responseFor: () => ({ data: { id: 'inv_1' } }),
+			});
+			await new Frihet().execute.call(createCtx);
+
+			const { ctx: sendCtx, captured: sendCaptured } = buildMockContext({
+				params: {
+					resource: 'invoice',
+					operation: 'send',
+					invoiceId: 'inv_1',
+					sendEmail: '[email protected]',
+				},
+				responseFor: () => ({ data: { success: true } }),
+			});
+			await new Frihet().execute.call(sendCtx);
+
+			const key1 = createCaptured[0].headers['Idempotency-Key'];
+			const key2 = sendCaptured[0].headers['Idempotency-Key'];
+			expect(key1).toMatch(UUID_V4_RE);
+			expect(key2).toMatch(UUID_V4_RE);
+			expect(key2).not.toBe(key1);
+
+			for (const [operation, extra] of [
+				['get', { invoiceId: 'inv_1' }],
+				['update', { invoiceId: 'inv_1', invoiceUpdate: { notes: 'updated' } }],
+				['delete', { invoiceId: 'inv_1' }],
+			] as const) {
+				const { ctx, captured } = buildMockContext({
+					params: { resource: 'invoice', operation, ...extra },
+					responseFor: () => ({ data: { id: 'inv_1' } }),
+				});
+				await new Frihet().execute.call(ctx);
+				expect(captured[0].headers['Idempotency-Key']).toBeUndefined();
+			}
+		});
+
+		it('preserves caller-supplied Idempotency-Key headers (case-insensitive) without overwriting', async () => {
+			const { ctx: upperCtx, captured: upperCaptured } = buildMockContext({
+				params: {},
+				responseFor: () => ({ data: { id: 'inv_upper' } }),
+			});
+			await frihetApiRequest.call(upperCtx, 'POST', '/invoices', { clientName: 'A' }, undefined, {
+				'Idempotency-Key': 'caller-key-1',
+			});
+			expect(upperCaptured[0].headers['Idempotency-Key']).toBe('caller-key-1');
+
+			const { ctx: lowerCtx, captured: lowerCaptured } = buildMockContext({
+				params: {},
+				responseFor: () => ({ data: { id: 'inv_lower' } }),
+			});
+			await frihetApiRequest.call(lowerCtx, 'POST', '/invoices', { clientName: 'B' }, undefined, {
+				'idempotency-key': 'caller-key-2',
+			});
+			expect(lowerCaptured[0].headers['idempotency-key']).toBe('caller-key-2');
+			expect(lowerCaptured[0].headers['Idempotency-Key']).toBeUndefined();
 		});
 	});
 
