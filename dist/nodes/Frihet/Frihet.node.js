@@ -1742,28 +1742,17 @@ class Frihet {
                 // MARK PAID — invoice only
                 // ===================================================================
                 // ERP body schema is strict zod accepting only `paidDate`
-                // (publicApi.ts:5832-5834). No `paymentMethod` field — payment-
+                // (publicApi.ts:7240-7242). No `paymentMethod` field — payment-
                 // method tracking lives on the legacy `payments[]` ledger,
                 // Stripe Connect `paymentDetails`, or Payment Authority V1.
                 //
-                // PAYMENT AUTHORITY V1 (B1/B2 hard fail): the V1 ledger is
-                // forward-only and runs as a Firebase Callable, not REST.
-                // The legacy `/paid` endpoint does NOT check the V1 cut marker
-                // (publicApi.ts:5827-5859 does not reference paymentAuthorityVersion)
-                // — so calling it on a V1 invoice silently creates an
-                // AUTHORITY_MISSING / PROJECTION_DRIFT divergence (see
-                // paymentAuthorityV1.ts:501-502, :881, :1346). We pre-fetch
-                // the invoice and fail closed on V1.
+                // ERP `POST /v1/invoices/:id/paid` (publicApiInvoicePaid.ts)
+                // handles both legacy invoices and `paymentAuthorityVersion=1`
+                // invoices directly when an `Idempotency-Key` header is sent
+                // (auto-injected by `frihetApiRequest` on POST requests).
                 else if (operation === 'markPaid') {
                     const id = this.getNodeParameter('invoiceId', i);
                     const markPaidAdditional = this.getNodeParameter('markPaidAdditional', i, {});
-                    // Pre-fetch the invoice to detect Payment Authority V1.
-                    const invoiceRead = await GenericFunctions_1.frihetApiRequest.call(this, 'GET', `/invoices/${id}`);
-                    const invoiceDoc = (invoiceRead?.data ?? invoiceRead);
-                    const v1 = invoiceDoc?.paymentAuthorityVersion;
-                    if (v1 === 1) {
-                        throw new n8n_workflow_1.NodeOperationError(this.getNode(), `Invoice ${id} has paymentAuthorityVersion=1 (Payment Authority V1 cut marker). The legacy REST /paid endpoint does NOT update V1's forward-only ledger and will create AUTHORITY_MISSING / PROJECTION_DRIFT divergence. To mark this V1 invoice paid, use the Frihet app's Payment Authority V1 UI — it calls postInvoicePaymentV1 (a Firebase Callable) and is the only supported surface today. The @frihet/mcp-server does NOT expose a V1 write tool — its mark_invoice_paid wraps the same legacy REST endpoint and has the same divergence risk. The legacy markPaid action is BLOCKED for V1 invoices.`, { itemIndex: i });
-                    }
                     const body = {};
                     if (markPaidAdditional.paidDate)
                         body.paidDate = markPaidAdditional.paidDate;
